@@ -1,0 +1,291 @@
+import { App } from '@slack/bolt';
+import dotenv from 'dotenv';
+import pdfParse from 'pdf-parse';
+import {
+  extractShareContext,
+  isAlreadyReactedError,
+  isPdf,
+  type SlackFileLike,
+} from './core.js';
+import { createPaperWorkflow } from './workflow.js';
+
+dotenv.config();
+
+const {
+  SLACK_BOT_TOKEN,
+  SLACK_SIGNING_SECRET,
+  SLACK_APP_TOKEN,
+  SLACK_SOCKET_MODE,
+  OPENAI_API_KEY,
+  OPENAI_MODEL,
+  OPENAI_CLASSIFIER_MODEL,
+  PORT,
+  SLACK_FILE_POLLING,
+  SLACK_FILE_POLL_INTERVAL_MS,
+} = process.env;
+
+if (!SLACK_BOT_TOKEN || !SLACK_SIGNING_SECRET) {
+  throw new Error('Missing SLACK_BOT_TOKEN or SLACK_SIGNING_SECRET in environment.');
+}
+
+const socketMode = SLACK_SOCKET_MODE === 'true';
+if (socketMode && !SLACK_APP_TOKEN) {
+  throw new Error('SLACK_APP_TOKEN is required when SLACK_SOCKET_MODE=true.');
+}
+
+const app = new App({
+  token: SLACK_BOT_TOKEN,
+  signingSecret: SLACK_SIGNING_SECRET,
+  socketMode,
+  appToken: SLACK_APP_TOKEN,
+  port: PORT ? Number(PORT) : 3000,
+});
+
+const paperWorkflow = createPaperWorkflow({
+  openAIApiKey: OPENAI_API_KEY,
+  summaryModel: OPENAI_MODEL || 'gpt-5.2',
+  classifierModel: OPENAI_CLASSIFIER_MODEL || 'gpt-5-nano',
+});
+
+type ReactionClient = {
+  reactions: {
+    add(args: { channel: string; timestamp: string; name: string }): Promise<unknown>;
+  };
+  files: {
+    info(args: { file: string }): Promise<{ file?: SlackFileLike }>;
+    list(args: { count?: number; types?: string }): Promise<{ files?: SlackFileLike[] }>;
+  };
+  chat: {
+    postMessage(args: { channel: string; thread_ts?: string; text: string; mrkdwn?: boolean }): Promise<unknown>;
+  };
+};
+
+type LoggerLike = {
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+};
+
+type SlackEventEnvelope = {
+  type?: string;
+  event_id?: string;
+  event_time?: number;
+  payload?: {
+    type?: string;
+    event_id?: string;
+    event_time?: number;
+    event?: {
+      type?: string;
+      subtype?: string;
+      channel?: string;
+      channel_id?: string;
+      user?: string;
+      bot_id?: string;
+      ts?: string;
+      event_ts?: string;
+      file_id?: string;
+      text?: string;
+    };
+  };
+  event?: {
+    type?: string;
+    subtype?: string;
+    channel?: string;
+    channel_id?: string;
+    user?: string;
+    bot_id?: string;
+    ts?: string;
+    event_ts?: string;
+    file_id?: string;
+    text?: string;
+  };
+};
+
+async function safeAddReaction(
+  client: ReactionClient,
+  logger: LoggerLike,
+  channel: string,
+  timestamp: string,
+  name: string,
+): Promise<void> {
+  try {
+    await client.reactions.add({ channel, timestamp, name });
+  } catch (error) {
+    if (isAlreadyReactedError(error)) {
+      logger.info(`Reaction :${name}: already exists for ${channel}:${timestamp}.`);
+      return;
+    }
+    throw error;
+  }
+}
+
+app.use(async ({ body, logger, next }) => {
+  const envelope = body as SlackEventEnvelope;
+  const resolved =
+    envelope.type === 'events_api' && envelope.payload
+      ? {
+          type: envelope.payload.type,
+          event_id: envelope.payload.event_id,
+          event_time: envelope.payload.event_time,
+          event: envelope.payload.event,
+        }
+      : {
+          type: envelope.type,
+          event_id: envelope.event_id,
+          event_time: envelope.event_time,
+          event: envelope.event,
+        };
+
+  const e = resolved.event;
+
+  if (e) {
+    const messageText =
+      e.type === 'message' && e.text ? ` text="${e.text.replace(/\s+/g, ' ').slice(0, 160)}"` : '';
+    logger.info(
+      `[event] envelope=${envelope.type ?? 'unknown'} payload_type=${resolved.type ?? 'unknown'} id=${
+        resolved.event_id ?? 'n/a'
+      } type=${e.type ?? 'unknown'} subtype=${e.subtype ?? 'none'} channel=${
+        e.channel ?? e.channel_id ?? 'n/a'
+      } user=${e.user ?? e.bot_id ?? 'n/a'} file=${e.file_id ?? 'n/a'} ts=${e.ts ?? e.event_ts ?? 'n/a'} event_time=${resolved.event_time ?? 'n/a'
+      }${messageText}`,
+    );
+  } else {
+    logger.info(`[event] non-event-callback payload type=${envelope.type ?? 'unknown'}`);
+  }
+
+  await next();
+});
+
+const processedFileIds = new Set<string>();
+const startupUnix = Math.floor(Date.now() / 1000);
+const filePollingEnabled = SLACK_FILE_POLLING !== 'false';
+const filePollIntervalMs = Number(SLACK_FILE_POLL_INTERVAL_MS || '15000');
+
+async function processFileById(
+  client: ReactionClient,
+  logger: LoggerLike,
+  fileId: string,
+  preferredChannel?: string,
+  source: 'event' | 'poll' = 'event',
+): Promise<void> {
+  if (processedFileIds.has(fileId)) {
+    return;
+  }
+  processedFileIds.add(fileId);
+  logger.info(`[catch] source=${source} file=${fileId} preferred_channel=${preferredChannel ?? 'n/a'}`);
+
+  try {
+    const info = await client.files.info({ file: fileId });
+    const file = info.file as SlackFileLike | undefined;
+
+    if (!file || !isPdf(file)) {
+      return;
+    }
+
+    if (!file.url_private_download) {
+      logger.warn(`Skipping file ${file.id ?? fileId} because url_private_download is missing.`);
+      return;
+    }
+
+    const pdfResponse = await fetch(file.url_private_download, {
+      headers: {
+        Authorization: `Bearer ${SLACK_BOT_TOKEN}`,
+      },
+    });
+
+    if (!pdfResponse.ok) {
+      logger.error(`Failed to download PDF ${file.id ?? fileId}: ${pdfResponse.status} ${pdfResponse.statusText}`);
+      return;
+    }
+
+    const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
+    const parsed = await pdfParse(pdfBuffer);
+    const text = parsed.text?.trim() || '';
+
+    const shareContext = extractShareContext(file, preferredChannel);
+    if (!shareContext) {
+      logger.warn(`Cannot resolve message context for file ${file.id ?? fileId}.`);
+      return;
+    }
+
+    const classification = await paperWorkflow.classify({
+      fileName: file.name || 'paper.pdf',
+      paperText: text,
+    });
+
+    if (!classification.isPaper) {
+      await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'wave');
+      logger.info(`File ${file.id ?? fileId} does not look like a research paper.`);
+      return;
+    }
+
+    await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'eyes');
+
+    const summaryResult = await paperWorkflow.summarize({
+      fileName: file.name || 'paper.pdf',
+      paperText: text,
+    });
+
+    if (!summaryResult.summary) {
+      await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'wave');
+      logger.warn(
+        `Summary skipped for file ${file.id ?? fileId}: ${summaryResult.skipReason ?? 'unknown_reason'}${
+          summaryResult.errorMessage ? ` (${summaryResult.errorMessage})` : ''
+        }.`,
+      );
+      return;
+    }
+
+    await client.chat.postMessage({
+      channel: shareContext.channel,
+      thread_ts: shareContext.threadTs,
+      text: `The paper summary written by slackPaperAIBot\n\n${summaryResult.summary}`,
+      mrkdwn: true,
+    });
+  } catch (error) {
+    logger.error(error);
+  }
+}
+
+app.event('file_shared', async ({ event, client, logger }) => {
+  await processFileById(client as unknown as ReactionClient, logger, event.file_id, event.channel_id, 'event');
+});
+
+async function start(): Promise<void> {
+  await app.start();
+  console.log(`Slack paper agent is running on port ${PORT ? Number(PORT) : 3000}.`);
+
+  if (filePollingEnabled) {
+    console.log(`Slack file polling fallback enabled (${filePollIntervalMs}ms interval).`);
+    setInterval(async () => {
+      try {
+        const listed = await (app.client as unknown as ReactionClient).files.list({
+          count: 20,
+          types: 'pdf',
+        });
+        const files = listed.files ?? [];
+
+        for (const file of files) {
+          const fileId = file.id;
+          if (!fileId) continue;
+          const created = (file as { created?: number }).created ?? 0;
+          if (created < startupUnix) continue;
+          await processFileById(
+            app.client as unknown as ReactionClient,
+            app.logger as unknown as LoggerLike,
+            fileId,
+            undefined,
+            'poll',
+          );
+        }
+      } catch (error) {
+        app.logger.error(error);
+      }
+    }, filePollIntervalMs);
+  }
+}
+
+start().catch((error) => {
+  console.error('Failed to start app:', error);
+  process.exit(1);
+});

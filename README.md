@@ -32,14 +32,18 @@ cp .env.example .env
 
 3. Configure your Slack app:
    - Bot token scopes:
+     - `app_mentions:read`
      - `files:read`
      - `chat:write`
      - `reactions:write`
-   - Subscribe to bot event:
+   - Subscribe to bot events:
      - `file_shared`
+     - `app_mention`
    - If using Socket Mode:
      - Enable Socket Mode
      - Create an app-level token with `connections:write`
+   - If you are not using Socket Mode, set Request URL to your app endpoint (for example `https://<host>/slack/events`).
+   - Reinstall the app to the workspace after changing scopes or events.
 
 4. Run:
 
@@ -52,6 +56,39 @@ npm run dev
 ```bash
 npm run test
 ```
+
+## Startup Message
+
+- Optional env vars:
+  - `SLACK_STARTUP_CHANNEL_ID` (channel ID like `C0123456789`)
+  - `SLACK_STARTUP_MESSAGE` (custom text)
+- If `SLACK_STARTUP_CHANNEL_ID` is set, the bot posts a startup message when it boots.
+- The bot must already be a member of that channel.
+
+## Mention Trigger
+
+- Mention the bot in the file thread to force re-processing (for example: `@slackPaperAIBot summarize again`).
+  - Priority order:
+    - previously misclassified files
+    - files where summary generation was skipped/failed
+    - files never processed by the bot
+    - newest PDF fallback in that same thread
+- Mention the bot with a file id to target a specific file (for example: `@slackPaperAIBot FXXXXXXXX`).
+  - If you mention in a thread, the file must belong to that thread.
+  - If you mention outside a thread without a file id, the bot uses the newest matching PDF in that channel.
+
+## Quick Test
+
+1. Start the bot:
+
+```bash
+npm run dev
+```
+
+2. In Slack, upload a PDF in a channel where the bot is present.
+3. Verify the bot reacts (`👀` or `👋`) and posts a thread summary when available.
+4. If a file was misclassified or skipped, mention the bot in that file's thread.
+5. If needed, mention the bot with a specific file ID (for example `@slackPaperAIBot FXXXXXXXX`).
 
 ## Notes
 

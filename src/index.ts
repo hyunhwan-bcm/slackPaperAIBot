@@ -20,6 +20,8 @@ const {
   OPENAI_MODEL,
   OPENAI_CLASSIFIER_MODEL,
   PORT,
+  SLACK_STARTUP_CHANNEL_ID,
+  SLACK_STARTUP_MESSAGE,
   SLACK_FILE_POLLING,
   SLACK_FILE_POLL_INTERVAL_MS,
 } = process.env;
@@ -101,6 +103,16 @@ type SlackEventEnvelope = {
   };
 };
 
+type MentionEventContext = {
+  channel?: string;
+  channel_id?: string;
+  ts?: string;
+  event_ts?: string;
+  thread_ts?: string;
+  text?: string;
+  user?: string;
+};
+
 async function safeAddReaction(
   client: ReactionClient,
   logger: LoggerLike,
@@ -139,8 +151,7 @@ app.use(async ({ body, logger, next }) => {
   const e = resolved.event;
 
   if (e) {
-    const messageText =
-      e.type === 'message' && e.text ? ` text="${e.text.replace(/\s+/g, ' ').slice(0, 160)}"` : '';
+    const messageText = e.text ? ` text="${e.text.replace(/\s+/g, ' ').slice(0, 160)}"` : '';
     logger.info(
       `[event] envelope=${envelope.type ?? 'unknown'} payload_type=${resolved.type ?? 'unknown'} id=${
         resolved.event_id ?? 'n/a'
@@ -157,34 +168,126 @@ app.use(async ({ body, logger, next }) => {
 });
 
 const processedFileIds = new Set<string>();
+const fileProcessState = new Map<
+  string,
+  {
+    isPaper: boolean;
+    summarized: boolean;
+    skipReason?: string;
+    updatedAt: number;
+  }
+>();
 const startupUnix = Math.floor(Date.now() / 1000);
 const filePollingEnabled = SLACK_FILE_POLLING !== 'false';
 const filePollIntervalMs = Number(SLACK_FILE_POLL_INTERVAL_MS || '15000');
+
+type ProcessSource = 'event' | 'poll' | 'mention';
+
+type ProcessResult = {
+  status:
+    | 'already_processed'
+    | 'not_pdf'
+    | 'missing_download'
+    | 'download_failed'
+    | 'missing_context'
+    | 'not_paper'
+    | 'summary_skipped'
+    | 'posted'
+    | 'error';
+  fileId: string;
+  fileName?: string;
+  skipReason?: string;
+  errorMessage?: string;
+};
+
+function fileSharedInChannel(file: SlackFileLike, channelId: string): boolean {
+  const publicShares = file.shares?.public ?? {};
+  const privateShares = file.shares?.private ?? {};
+  return Boolean(publicShares[channelId]?.length || privateShares[channelId]?.length);
+}
+
+function extractFileIdFromText(text: string): string | null {
+  const match = text.match(/\b(F[A-Z0-9]{8,})\b/i);
+  return match?.[1]?.toUpperCase() ?? null;
+}
+
+function shareMatchesThread(shareContext: { messageTs: string; threadTs?: string }, threadTs?: string): boolean {
+  if (!threadTs) return true;
+  return shareContext.threadTs === threadTs || shareContext.messageTs === threadTs;
+}
+
+async function findReadCandidateFileId(
+  client: ReactionClient,
+  channelId: string,
+  threadTs?: string,
+): Promise<string | null> {
+  const listed = await client.files.list({
+    count: 50,
+    types: 'pdf',
+  });
+
+  const files = (listed.files ?? [])
+    .filter((file): file is SlackFileLike & { id: string } => typeof file.id === 'string')
+    .sort((a, b) => ((b as { created?: number }).created ?? 0) - ((a as { created?: number }).created ?? 0));
+
+  let newestInChannel: string | null = null;
+
+  for (const fileItem of files) {
+    const info = await client.files.info({ file: fileItem.id });
+    const file = info.file as SlackFileLike | undefined;
+    if (!file || !isPdf(file) || !fileSharedInChannel(file, channelId)) {
+      continue;
+    }
+    const shareContext = extractShareContext(file, channelId);
+    if (!shareContext || !shareMatchesThread(shareContext, threadTs)) {
+      continue;
+    }
+
+    if (!newestInChannel) {
+      newestInChannel = fileItem.id;
+    }
+
+    const state = fileProcessState.get(fileItem.id);
+
+    if (state && (!state.isPaper || !state.summarized)) {
+      return fileItem.id;
+    }
+
+    if (!state) {
+      return fileItem.id;
+    }
+  }
+
+  return newestInChannel;
+}
 
 async function processFileById(
   client: ReactionClient,
   logger: LoggerLike,
   fileId: string,
   preferredChannel?: string,
-  source: 'event' | 'poll' = 'event',
-): Promise<void> {
-  if (processedFileIds.has(fileId)) {
-    return;
+  source: ProcessSource = 'event',
+  forceRead = false,
+): Promise<ProcessResult> {
+  if (processedFileIds.has(fileId) && !forceRead) {
+    return { status: 'already_processed', fileId };
   }
   processedFileIds.add(fileId);
-  logger.info(`[catch] source=${source} file=${fileId} preferred_channel=${preferredChannel ?? 'n/a'}`);
+  logger.info(
+    `[catch] source=${source} file=${fileId} preferred_channel=${preferredChannel ?? 'n/a'} force_read=${String(forceRead)}`,
+  );
 
   try {
     const info = await client.files.info({ file: fileId });
     const file = info.file as SlackFileLike | undefined;
 
     if (!file || !isPdf(file)) {
-      return;
+      return { status: 'not_pdf', fileId };
     }
 
     if (!file.url_private_download) {
       logger.warn(`Skipping file ${file.id ?? fileId} because url_private_download is missing.`);
-      return;
+      return { status: 'missing_download', fileId, fileName: file.name };
     }
 
     const pdfResponse = await fetch(file.url_private_download, {
@@ -195,7 +298,7 @@ async function processFileById(
 
     if (!pdfResponse.ok) {
       logger.error(`Failed to download PDF ${file.id ?? fileId}: ${pdfResponse.status} ${pdfResponse.statusText}`);
-      return;
+      return { status: 'download_failed', fileId, fileName: file.name };
     }
 
     const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
@@ -205,7 +308,7 @@ async function processFileById(
     const shareContext = extractShareContext(file, preferredChannel);
     if (!shareContext) {
       logger.warn(`Cannot resolve message context for file ${file.id ?? fileId}.`);
-      return;
+      return { status: 'missing_context', fileId, fileName: file.name };
     }
 
     const classification = await paperWorkflow.classify({
@@ -213,10 +316,21 @@ async function processFileById(
       paperText: text,
     });
 
-    if (!classification.isPaper) {
+    if (!classification.isPaper && !forceRead) {
       await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'wave');
       logger.info(`File ${file.id ?? fileId} does not look like a research paper.`);
-      return;
+      fileProcessState.set(fileId, {
+        isPaper: false,
+        summarized: false,
+        skipReason: classification.skipReason ?? 'not_research_paper',
+        updatedAt: Date.now(),
+      });
+      return {
+        status: 'not_paper',
+        fileId,
+        fileName: file.name,
+        skipReason: classification.skipReason ?? 'not_research_paper',
+      };
     }
 
     await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'eyes');
@@ -233,7 +347,19 @@ async function processFileById(
           summaryResult.errorMessage ? ` (${summaryResult.errorMessage})` : ''
         }.`,
       );
-      return;
+      fileProcessState.set(fileId, {
+        isPaper: true,
+        summarized: false,
+        skipReason: summaryResult.skipReason,
+        updatedAt: Date.now(),
+      });
+      return {
+        status: 'summary_skipped',
+        fileId,
+        fileName: file.name,
+        skipReason: summaryResult.skipReason,
+        errorMessage: summaryResult.errorMessage,
+      };
     }
 
     await client.chat.postMessage({
@@ -242,8 +368,17 @@ async function processFileById(
       text: `The paper summary written by slackPaperAIBot\n\n${summaryResult.summary}`,
       mrkdwn: true,
     });
+
+    fileProcessState.set(fileId, {
+      isPaper: true,
+      summarized: true,
+      updatedAt: Date.now(),
+    });
+    return { status: 'posted', fileId, fileName: file.name };
   } catch (error) {
     logger.error(error);
+    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+    return { status: 'error', fileId, errorMessage };
   }
 }
 
@@ -251,9 +386,114 @@ app.event('file_shared', async ({ event, client, logger }) => {
   await processFileById(client as unknown as ReactionClient, logger, event.file_id, event.channel_id, 'event');
 });
 
+app.event('app_mention', async ({ event, client, logger }) => {
+  const mentionEvent = event as unknown as MentionEventContext;
+  const channelId = mentionEvent.channel ?? mentionEvent.channel_id;
+  const mentionTs = mentionEvent.ts ?? mentionEvent.event_ts;
+  const sourceThreadTs = mentionEvent.thread_ts;
+  const replyThreadTs = sourceThreadTs ?? mentionTs;
+  const mentionClient = client as unknown as ReactionClient;
+
+  if (!channelId || !mentionTs) {
+    logger.warn(
+      `[mention] Missing channel or timestamp from app_mention event. channel=${
+        mentionEvent.channel ?? mentionEvent.channel_id ?? 'n/a'
+      } ts=${mentionEvent.ts ?? mentionEvent.event_ts ?? 'n/a'}`,
+    );
+    return;
+  }
+
+  try {
+    logger.info(
+      `[mention] user=${mentionEvent.user ?? 'n/a'} channel=${channelId} thread=${
+        sourceThreadTs ?? 'n/a'
+      } mention_ts=${mentionTs} text="${(mentionEvent.text ?? '').trim()}"`,
+    );
+    const requestedFileId = extractFileIdFromText(mentionEvent.text ?? '');
+
+    if (requestedFileId && sourceThreadTs) {
+      const info = await mentionClient.files.info({ file: requestedFileId });
+      const file = info.file as SlackFileLike | undefined;
+      const shareContext = file ? extractShareContext(file, channelId) : null;
+      if (!shareContext || !shareMatchesThread(shareContext, sourceThreadTs)) {
+        await mentionClient.chat.postMessage({
+          channel: channelId,
+          thread_ts: replyThreadTs,
+          text: `File ${requestedFileId} is not shared in this thread.`,
+          mrkdwn: true,
+        });
+        return;
+      }
+    }
+
+    const targetFileId =
+      requestedFileId ??
+      (await findReadCandidateFileId(
+        mentionClient,
+        channelId,
+        sourceThreadTs,
+      ));
+
+    if (!targetFileId) {
+      await mentionClient.chat.postMessage({
+        channel: channelId,
+        thread_ts: replyThreadTs,
+        text: sourceThreadTs
+          ? 'No PDF found in this thread to read.'
+          : 'No PDF found in this channel to read. Upload a paper or mention me with `FXXXXXXXX`.',
+        mrkdwn: true,
+      });
+      return;
+    }
+
+    const result = await processFileById(
+      mentionClient,
+      logger,
+      targetFileId,
+      channelId,
+      'mention',
+      true,
+    );
+
+    await mentionClient.chat.postMessage({
+      channel: channelId,
+      thread_ts: replyThreadTs,
+      text:
+        result.status === 'posted'
+          ? `Processed ${result.fileName ?? targetFileId} and posted summary in thread.`
+          : `Processed ${result.fileName ?? targetFileId} with status: ${result.status}${
+              result.skipReason ? ` (${result.skipReason})` : ''
+            }${result.errorMessage ? ` - ${result.errorMessage}` : ''}`,
+      mrkdwn: true,
+    });
+  } catch (error) {
+    logger.error(error);
+    await mentionClient.chat.postMessage({
+      channel: channelId,
+      thread_ts: replyThreadTs,
+      text: 'Failed to process the mention request. Check bot logs for details.',
+      mrkdwn: true,
+    });
+  }
+});
+
 async function start(): Promise<void> {
   await app.start();
   console.log(`Slack paper agent is running on port ${PORT ? Number(PORT) : 3000}.`);
+
+  if (SLACK_STARTUP_CHANNEL_ID) {
+    try {
+      await (app.client as unknown as ReactionClient).chat.postMessage({
+        channel: SLACK_STARTUP_CHANNEL_ID,
+        text:
+          SLACK_STARTUP_MESSAGE ||
+          `slackPaperAIBot is up and running on port ${PORT ? Number(PORT) : 3000}.`,
+        mrkdwn: true,
+      });
+    } catch (error) {
+      app.logger.warn(`Failed to send startup message: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   if (filePollingEnabled) {
     console.log(`Slack file polling fallback enabled (${filePollIntervalMs}ms interval).`);

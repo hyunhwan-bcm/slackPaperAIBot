@@ -103,6 +103,16 @@ type SlackEventEnvelope = {
   };
 };
 
+type MentionEventContext = {
+  channel?: string;
+  channel_id?: string;
+  ts?: string;
+  event_ts?: string;
+  thread_ts?: string;
+  text?: string;
+  user?: string;
+};
+
 async function safeAddReaction(
   client: ReactionClient,
   logger: LoggerLike,
@@ -141,8 +151,7 @@ app.use(async ({ body, logger, next }) => {
   const e = resolved.event;
 
   if (e) {
-    const messageText =
-      e.type === 'message' && e.text ? ` text="${e.text.replace(/\s+/g, ' ').slice(0, 160)}"` : '';
+    const messageText = e.text ? ` text="${e.text.replace(/\s+/g, ' ').slice(0, 160)}"` : '';
     logger.info(
       `[event] envelope=${envelope.type ?? 'unknown'} payload_type=${resolved.type ?? 'unknown'} id=${
         resolved.event_id ?? 'n/a'
@@ -172,7 +181,7 @@ const startupUnix = Math.floor(Date.now() / 1000);
 const filePollingEnabled = SLACK_FILE_POLLING !== 'false';
 const filePollIntervalMs = Number(SLACK_FILE_POLL_INTERVAL_MS || '15000');
 
-type ProcessSource = 'event' | 'poll' | 'command';
+type ProcessSource = 'event' | 'poll' | 'mention';
 
 type ProcessResult = {
   status:
@@ -191,11 +200,6 @@ type ProcessResult = {
   errorMessage?: string;
 };
 
-type CommandThreadContext = {
-  thread_ts?: string;
-  message_ts?: string;
-};
-
 function fileSharedInChannel(file: SlackFileLike, channelId: string): boolean {
   const publicShares = file.shares?.public ?? {};
   const privateShares = file.shares?.private ?? {};
@@ -210,10 +214,6 @@ function extractFileIdFromText(text: string): string | null {
 function shareMatchesThread(shareContext: { messageTs: string; threadTs?: string }, threadTs?: string): boolean {
   if (!threadTs) return true;
   return shareContext.threadTs === threadTs || shareContext.messageTs === threadTs;
-}
-
-function resolveCommandThreadTs(command: CommandThreadContext): string | undefined {
-  return command.thread_ts ?? command.message_ts;
 }
 
 async function findReadCandidateFileId(
@@ -386,31 +386,41 @@ app.event('file_shared', async ({ event, client, logger }) => {
   await processFileById(client as unknown as ReactionClient, logger, event.file_id, event.channel_id, 'event');
 });
 
-app.command('/read', async ({ ack, command, client, logger, respond }) => {
-  await ack();
+app.event('app_mention', async ({ event, client, logger }) => {
+  const mentionEvent = event as unknown as MentionEventContext;
+  const channelId = mentionEvent.channel ?? mentionEvent.channel_id;
+  const mentionTs = mentionEvent.ts ?? mentionEvent.event_ts;
+  const sourceThreadTs = mentionEvent.thread_ts;
+  const replyThreadTs = sourceThreadTs ?? mentionTs;
+  const mentionClient = client as unknown as ReactionClient;
+
+  if (!channelId || !mentionTs) {
+    logger.warn(
+      `[mention] Missing channel or timestamp from app_mention event. channel=${
+        mentionEvent.channel ?? mentionEvent.channel_id ?? 'n/a'
+      } ts=${mentionEvent.ts ?? mentionEvent.event_ts ?? 'n/a'}`,
+    );
+    return;
+  }
 
   try {
-    const commandThreadTs = resolveCommandThreadTs(command as unknown as CommandThreadContext);
     logger.info(
-      `[command] /read user=${command.user_id} channel=${command.channel_id} thread=${commandThreadTs ?? 'n/a'} text="${(command.text ?? '').trim()}"`,
+      `[mention] user=${mentionEvent.user ?? 'n/a'} channel=${channelId} thread=${
+        sourceThreadTs ?? 'n/a'
+      } mention_ts=${mentionTs} text="${(mentionEvent.text ?? '').trim()}"`,
     );
-    const requestedFileId = extractFileIdFromText(command.text ?? '');
-    if (!requestedFileId && !commandThreadTs) {
-      await respond({
-        response_type: 'ephemeral',
-        text: 'Run `/read` inside the file thread, or pass a file id: `/read FXXXXXXXX`.',
-      });
-      return;
-    }
+    const requestedFileId = extractFileIdFromText(mentionEvent.text ?? '');
 
-    if (requestedFileId && commandThreadTs) {
-      const info = await (client as unknown as ReactionClient).files.info({ file: requestedFileId });
+    if (requestedFileId && sourceThreadTs) {
+      const info = await mentionClient.files.info({ file: requestedFileId });
       const file = info.file as SlackFileLike | undefined;
-      const shareContext = file ? extractShareContext(file, command.channel_id) : null;
-      if (!shareContext || !shareMatchesThread(shareContext, commandThreadTs)) {
-        await respond({
-          response_type: 'ephemeral',
+      const shareContext = file ? extractShareContext(file, channelId) : null;
+      if (!shareContext || !shareMatchesThread(shareContext, sourceThreadTs)) {
+        await mentionClient.chat.postMessage({
+          channel: channelId,
+          thread_ts: replyThreadTs,
           text: `File ${requestedFileId} is not shared in this thread.`,
+          mrkdwn: true,
         });
         return;
       }
@@ -419,49 +429,50 @@ app.command('/read', async ({ ack, command, client, logger, respond }) => {
     const targetFileId =
       requestedFileId ??
       (await findReadCandidateFileId(
-        client as unknown as ReactionClient,
-        command.channel_id,
-        commandThreadTs,
+        mentionClient,
+        channelId,
+        sourceThreadTs,
       ));
 
     if (!targetFileId) {
-      await respond({
-        response_type: 'ephemeral',
-        text: commandThreadTs
+      await mentionClient.chat.postMessage({
+        channel: channelId,
+        thread_ts: replyThreadTs,
+        text: sourceThreadTs
           ? 'No PDF found in this thread to read.'
-          : 'No PDF found in this channel to read. Upload a paper or run `/read FXXXXXXXX`.',
+          : 'No PDF found in this channel to read. Upload a paper or mention me with `FXXXXXXXX`.',
+        mrkdwn: true,
       });
       return;
     }
 
     const result = await processFileById(
-      client as unknown as ReactionClient,
+      mentionClient,
       logger,
       targetFileId,
-      command.channel_id,
-      'command',
+      channelId,
+      'mention',
       true,
     );
 
-    if (result.status === 'posted') {
-      await respond({
-        response_type: 'ephemeral',
-        text: `Processed ${result.fileName ?? targetFileId} and posted summary in thread.`,
-      });
-      return;
-    }
-
-    await respond({
-      response_type: 'ephemeral',
-      text: `Processed ${result.fileName ?? targetFileId} with status: ${result.status}${
-        result.skipReason ? ` (${result.skipReason})` : ''
-      }${result.errorMessage ? ` - ${result.errorMessage}` : ''}`,
+    await mentionClient.chat.postMessage({
+      channel: channelId,
+      thread_ts: replyThreadTs,
+      text:
+        result.status === 'posted'
+          ? `Processed ${result.fileName ?? targetFileId} and posted summary in thread.`
+          : `Processed ${result.fileName ?? targetFileId} with status: ${result.status}${
+              result.skipReason ? ` (${result.skipReason})` : ''
+            }${result.errorMessage ? ` - ${result.errorMessage}` : ''}`,
+      mrkdwn: true,
     });
   } catch (error) {
     logger.error(error);
-    await respond({
-      response_type: 'ephemeral',
-      text: 'Failed to run `/read`. Check bot logs for details.',
+    await mentionClient.chat.postMessage({
+      channel: channelId,
+      thread_ts: replyThreadTs,
+      text: 'Failed to process the mention request. Check bot logs for details.',
+      mrkdwn: true,
     });
   }
 });

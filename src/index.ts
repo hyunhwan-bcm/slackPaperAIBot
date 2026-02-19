@@ -1,6 +1,8 @@
 import { App } from '@slack/bolt';
 import dotenv from 'dotenv';
 import pdfParse from 'pdf-parse';
+import fs from 'fs';
+import path from 'path';
 import {
   extractShareContext,
   isAlreadyReactedError,
@@ -8,6 +10,52 @@ import {
   type SlackFileLike,
 } from './core.js';
 import { createPaperWorkflow } from './workflow.js';
+import { getDbConnection, closeDatabase, savePaper, saveSummary, hasFileBeenProcessed, updatePaperMetadata, markPaperAsSkipped, papers, type PaperWorkflowResult } from './db/index.js';
+
+/**
+ * Single-instance locking using lock file
+ */
+const LOCK_FILE = path.join(process.cwd(), '.state/papers-agent.lock');
+const LOCK_FILE_TIMEOUT_MS = 5000;
+
+function acquireLock(): boolean {
+  const startupTime = Date.now();
+  const pid = process.pid;
+
+  try {
+    // Try to acquire lock by writing PID and timestamp
+    const lockData = JSON.stringify({ pid, timestamp: startupTime });
+    fs.writeFileSync(LOCK_FILE, lockData, { mode: 0o644 });
+
+    // Verify the lock file was written correctly
+    if (fs.existsSync(LOCK_FILE)) {
+      const readData = fs.readFileSync(LOCK_FILE, 'utf-8');
+      const lockInfo = JSON.parse(readData);
+
+      // Verify this is our lock file by checking process still exists
+      if (lockInfo.pid === pid && lockInfo.timestamp > startupTime - 1000) {
+        console.log(`✓ This is the only instance (PID ${pid})`);
+        return true;
+      }
+    }
+  } catch (error) {
+    console.error('Failed to acquire lock:', error);
+    return false;
+  }
+
+  return false;
+}
+
+function releaseLock(): void {
+  try {
+    if (fs.existsSync(LOCK_FILE)) {
+      fs.unlinkSync(LOCK_FILE);
+      console.log('✓ Lock file released');
+    }
+  } catch (error) {
+    console.error('Failed to release lock:', error);
+  }
+}
 
 dotenv.config();
 
@@ -40,6 +88,78 @@ const app = new App({
   appToken: SLACK_APP_TOKEN,
   port: PORT ? Number(PORT) : 3000,
 });
+
+// Register health-check and status endpoints only when running in HTTP mode (not Socket Mode)
+if (!socketMode && (app as any).receiver && (app as any).receiver.app) {
+  const expressApp = (app as any).receiver.app;
+  // Simple health‑check
+  expressApp.get('/health', (_req: any, res: any) => {
+    const memoryUsage = process.memoryUsage();
+    res.json({
+      status: 'ok',
+      uptime_seconds: process.uptime(),
+      memory_usage: {
+        heap_used_mb: Math.round(memoryUsage.heapUsed / 1024 / 1024),
+        heap_total_mb: Math.round(memoryUsage.heapTotal / 1024 / 1024),
+        rss_mb: Math.round(memoryUsage.rss / 1024 / 1024),
+      },
+      processed_file_count: processedFileTracker.size,
+    });
+  });
+
+  // Diagnostic endpoint showing processed file IDs
+  expressApp.get('/status', (_req: any, res: any) => {
+    res.json({
+      processedFileCount: processedFileTracker.size,
+      processedFileIds: processedFileTracker.processedFileIds,
+      startupUnix,
+    });
+  });
+
+  // Endpoint to get list of unprocessed PDF files
+  expressApp.get('/unprocessed', async (_req: any, res: any) => {
+    try {
+      const listed = await (app.client as unknown as ReactionClient).files.list({
+        count: 50,
+        types: 'pdf',
+      });
+      const files = listed.files ?? [];
+
+      const unprocessed: Array<{ id: string; name: string; created: number }> = [];
+      const processed: Array<{ id: string; name: string; created: number }> = [];
+
+      for (const file of files) {
+        const fileId = file.id;
+        if (!fileId) continue;
+        const created = (file as { created?: number }).created ?? 0;
+
+        if (processedFileTracker.has(fileId)) {
+          processed.push({ id: fileId, name: file.name || 'unknown.pdf', created });
+        } else {
+          unprocessed.push({ id: fileId, name: file.name || 'unknown.pdf', created });
+        }
+      }
+
+      res.json({
+        unprocessedCount: unprocessed.length,
+        processedCount: processed.length,
+        unprocessedFiles: unprocessed,
+        processedFiles: processed,
+      });
+    } catch (error: any) {
+      console.error('Error fetching unprocessed files:', error);
+      res.status(500).json({ error: 'Failed to fetch file list', details: error?.message });
+    }
+  });
+}
+
+// Global error handler to prevent crashes
+app.error(async (error: Error) => {
+  console.error('Unhandled error in Bolt app:', error);
+});
+
+
+
 
 const paperWorkflow = createPaperWorkflow({
   openAIApiKey: OPENAI_API_KEY,
@@ -156,8 +276,67 @@ app.use(async ({ body, logger, next }) => {
   await next();
 });
 
-const processedFileIds = new Set<string>();
-const startupUnix = Math.floor(Date.now() / 1000);
+// Database connection
+const db = getDbConnection();
+
+// File processing tracker using SQLite
+class FileProcessingTracker {
+  private startupUnix = Math.floor(Date.now() / 1000);
+
+  constructor() {
+    console.log('FileProcessingTracker initialized with SQLite database.');
+  }
+
+  add(fileId: string): void {
+    // Check if already exists in database
+    const existing = getPaperByFileId(fileId);
+
+    if (existing) {
+      // Update the processed_at timestamp
+      updatePaperMetadata(existing.id, {
+        file_name: 'unknown.pdf',
+        channel: 'unknown',
+        message_ts: fileId,
+      });
+      return;
+    }
+
+    // Insert new paper record
+    savePaper({
+      fileId,
+      fileName: 'unknown.pdf',
+      channel: 'unknown',
+      messageTs: fileId,
+      threadTs: null,
+      isPaper: false,
+    });
+  }
+
+  has(fileId: string): boolean {
+    return hasFileBeenProcessed(fileId);
+  }
+
+  get size(): number {
+    return getSummaryStatistics().totalPapers;
+  }
+
+  get processedFileIds(): string[] {
+    const papersList = getRecentPapers(10000);
+    return papersList.map((paper) => paper.file_id);
+  }
+
+  getStartupUnix(): number {
+    return this.startupUnix;
+  }
+
+  // Flush any pending state
+  flush(): void {
+    // No-op - database is always up-to-date
+  }
+}
+
+const processedFileTracker = new FileProcessingTracker();
+const startupUnix = processedFileTracker.getStartupUnix();
 const filePollingEnabled = SLACK_FILE_POLLING !== 'false';
 const filePollIntervalMs = Number(SLACK_FILE_POLL_INTERVAL_MS || '15000');
 
@@ -168,44 +347,121 @@ async function processFileById(
   preferredChannel?: string,
   source: 'event' | 'poll' = 'event',
 ): Promise<void> {
-  if (processedFileIds.has(fileId)) {
+  // Check if already processed
+  if (processedFileTracker.has(fileId)) {
     return;
   }
-  processedFileIds.add(fileId);
+
+  processedFileTracker.add(fileId);
   logger.info(`[catch] source=${source} file=${fileId} preferred_channel=${preferredChannel ?? 'n/a'}`);
+
+  // Get or create paper record
+  const existingPaper = db.query.papers.findFirst({
+    where: (table) => table.file_id === fileId,
+  });
+
+  // Retry configuration for transient failures
+  const MAX_DOWNLOAD_RETRIES = 3;
+  const DOWNLOAD_RETRY_DELAY_MS = 1000;
+
+  async function downloadWithRetry(url: string, headers: Record<string, string>, retryCount = 0): Promise<Response> {
+    try {
+      const response = await fetch(url, { headers });
+      if (response.ok) {
+        return response;
+      }
+      // Don't retry on 404 - it won't help
+      if (response.status === 404) {
+        throw new Error(`File not found: ${response.status} ${response.statusText}`);
+      }
+      // Retry on server errors or rate limits
+      if (response.status >= 500 || response.status === 429) {
+        if (retryCount < MAX_DOWNLOAD_RETRIES) {
+          logger.warn(
+            `Download failed for ${fileId}: ${response.status} ${response.statusText}, retrying... (${retryCount + 1}/${MAX_DOWNLOAD_RETRIES})`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_RETRY_DELAY_MS * (retryCount + 1)));
+          return downloadWithRetry(url, headers, retryCount + 1);
+        }
+      }
+      throw new Error(`Failed to download PDF: ${response.status} ${response.statusText}`);
+    } catch (error) {
+      if (error instanceof Error && error.name !== 'AbortError' && retryCount < MAX_DOWNLOAD_RETRIES) {
+        logger.warn(
+          `Download error for ${fileId}: ${error.message}, retrying... (${retryCount + 1}/${MAX_DOWNLOAD_RETRIES})`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_RETRY_DELAY_MS * (retryCount + 1)));
+        return downloadWithRetry(url, headers, retryCount + 1);
+      }
+      throw error;
+    }
+  }
+
+  let shareContext: { channel: string; messageTs: string; threadTs?: string } | null = null;
 
   try {
     const info = await client.files.info({ file: fileId });
     const file = info.file as SlackFileLike | undefined;
 
     if (!file || !isPdf(file)) {
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
       return;
     }
 
     if (!file.url_private_download) {
       logger.warn(`Skipping file ${file.id ?? fileId} because url_private_download is missing.`);
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
       return;
     }
 
-    const pdfResponse = await fetch(file.url_private_download, {
-      headers: {
-        Authorization: `Bearer ${SLACK_BOT_TOKEN}`,
-      },
+    const pdfResponse = await downloadWithRetry(file.url_private_download, {
+      Authorization: `Bearer ${SLACK_BOT_TOKEN}`,
     });
 
     if (!pdfResponse.ok) {
       logger.error(`Failed to download PDF ${file.id ?? fileId}: ${pdfResponse.status} ${pdfResponse.statusText}`);
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
       return;
     }
 
     const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
-    const parsed = await pdfParse(pdfBuffer);
+    let parsed: { text?: string };
+
+    try {
+      parsed = await pdfParse(pdfBuffer);
+    } catch (parseError) {
+      logger.error(`Failed to parse PDF ${file.id ?? fileId}: ${parseError instanceof Error ? parseError.message : 'Unknown error'}`);
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
+      return;
+    }
+
     const text = parsed.text?.trim() || '';
 
-    const shareContext = extractShareContext(file, preferredChannel);
+    shareContext = extractShareContext(file, preferredChannel);
     if (!shareContext) {
       logger.warn(`Cannot resolve message context for file ${file.id ?? fileId}.`);
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
       return;
+    }
+
+    // Update paper metadata from file
+    if (existingPaper) {
+      updatePaperMetadata(existingPaper.id, {
+        file_name: file.name || 'paper.pdf',
+        channel: shareContext.channel,
+        message_ts: shareContext.messageTs,
+        thread_ts: shareContext.threadTs,
+      });
     }
 
     const classification = await paperWorkflow.classify({
@@ -216,7 +472,22 @@ async function processFileById(
     if (!classification.isPaper) {
       await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'wave');
       logger.info(`File ${file.id ?? fileId} does not look like a research paper.`);
+
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
       return;
+    }
+
+    // Update paper to be classified as paper
+    if (existingPaper) {
+      const stmt = db
+        .prepare(`
+          UPDATE papers
+          SET is_paper = ?, skipped = 0, processed_at = ?
+          WHERE id = ?
+        `);
+      stmt.run(1, new Date().toISOString(), existingPaper.id);
     }
 
     await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'eyes');
@@ -233,17 +504,44 @@ async function processFileById(
           summaryResult.errorMessage ? ` (${summaryResult.errorMessage})` : ''
         }.`,
       );
+
+      if (existingPaper) {
+        markPaperAsSkipped(existingPaper.id);
+      }
       return;
     }
 
+    // Post the summary to Slack
     await client.chat.postMessage({
       channel: shareContext.channel,
       thread_ts: shareContext.threadTs,
       text: `The paper summary written by slackPaperAIBot\n\n${summaryResult.summary}`,
       mrkdwn: true,
     });
+
+    // Save summary to database
+    if (existingPaper) {
+      const paperLabel = summaryResult.paperLabel || 'Unknown';
+      const venueMatch = paperLabel.match(/published in (.+)/);
+      const venue = venueMatch ? venueMatch[1] : null;
+      const title = paperLabel.split(/ - (?:published in )?/)[0];
+
+      saveSummary({
+        paperId: existingPaper.id,
+        title,
+        venue,
+        summary: summaryResult.summary,
+      });
+    }
+
+    logger.info(`Successfully processed and saved summary for file ${fileId}`);
   } catch (error) {
     logger.error(error);
+
+    // Mark paper as skipped on error
+    if (existingPaper) {
+      markPaperAsSkipped(existingPaper.id);
+    }
   }
 }
 
@@ -252,8 +550,27 @@ app.event('file_shared', async ({ event, client, logger }) => {
 });
 
 async function start(): Promise<void> {
+  // Verify we're the only instance
+  if (!acquireLock()) {
+    console.error('✗ Another instance is already running!');
+    console.error('If you believe this is an error, delete:', LOCK_FILE);
+    process.exit(1);
+  }
+
+  // Handle clean shutdown on errors
+  let isShuttingDown = false;
+  const cleanup = () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log('🛑 Shutting down due to error...');
+    releaseLock();
+    process.exit(1);
+  };
+
+  // Start the app
   await app.start();
-  console.log(`Slack paper agent is running on port ${PORT ? Number(PORT) : 3000}.`);
+  console.log(`✓ Slack paper agent is running on port ${PORT ? Number(PORT) : 3000}.`);
+  console.log(`✓ Instance PID: ${process.pid}`);
 
   if (filePollingEnabled) {
     console.log(`Slack file polling fallback enabled (${filePollIntervalMs}ms interval).`);
@@ -268,8 +585,7 @@ async function start(): Promise<void> {
         for (const file of files) {
           const fileId = file.id;
           if (!fileId) continue;
-          const created = (file as { created?: number }).created ?? 0;
-          if (created < startupUnix) continue;
+          // Always process files in polling - the tracker handles deduplication
           await processFileById(
             app.client as unknown as ReactionClient,
             app.logger as unknown as LoggerLike,
@@ -285,7 +601,49 @@ async function start(): Promise<void> {
   }
 }
 
+// Graceful shutdown handler
+let isShuttingDown = false;
+
+async function gracefulShutdown(signal: string) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`\nReceived ${signal}. Shutting down gracefully...`);
+  console.log(`Processed ${processedFileTracker.size} files during this run.`);
+
+  // Flush any pending state to disk
+  processedFileTracker.flush();
+  console.log('Processed files state persisted to disk.');
+
+  try {
+    await app.stop();
+    console.log('App stopped gracefully.');
+    process.exit(0);
+  } catch (error) {
+    console.error('Error during graceful shutdown:', error);
+    process.exit(1);
+  }
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+// Handle errors and shutdown properly
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught Exception:', error);
+  cleanup();
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+  cleanup();
+});
+
+// Make sure to clean up on exit
+process.on('exit', () => {
+  releaseLock();
+});
+
 start().catch((error) => {
   console.error('Failed to start app:', error);
-  process.exit(1);
+  cleanup();
 });

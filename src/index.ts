@@ -109,8 +109,30 @@ if (socketMode && !SLACK_APP_TOKEN) {
 // Socket Mode ping/pong timeout configuration
 // Defaults in @slack/socket-mode: clientPingTimeout=5000ms, serverPingTimeout=30000ms
 // Increase clientPingTimeout to avoid spurious reconnections on high-latency networks.
-const SOCKET_MODE_CLIENT_PING_TIMEOUT_MS = Number(process.env.SOCKET_MODE_CLIENT_PING_TIMEOUT_MS || '15000');
-const SOCKET_MODE_SERVER_PING_TIMEOUT_MS = Number(process.env.SOCKET_MODE_SERVER_PING_TIMEOUT_MS || '60000');
+function parsePositiveTimeoutMs(envVarName: string, defaultValue: number): number {
+  const rawValue = process.env[envVarName];
+  if (rawValue === undefined) {
+    return defaultValue;
+  }
+
+  const parsedValue = Number(rawValue);
+  if (!Number.isFinite(parsedValue) || parsedValue <= 0) {
+    throw new Error(
+      `${envVarName} must be a positive number of milliseconds. Received: ${JSON.stringify(rawValue)}.`,
+    );
+  }
+
+  return parsedValue;
+}
+
+const SOCKET_MODE_CLIENT_PING_TIMEOUT_MS = parsePositiveTimeoutMs(
+  'SOCKET_MODE_CLIENT_PING_TIMEOUT_MS',
+  15000,
+);
+const SOCKET_MODE_SERVER_PING_TIMEOUT_MS = parsePositiveTimeoutMs(
+  'SOCKET_MODE_SERVER_PING_TIMEOUT_MS',
+  60000,
+);
 
 let receiver: SocketModeReceiver | undefined;
 if (socketMode) {

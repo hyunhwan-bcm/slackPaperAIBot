@@ -1,4 +1,5 @@
-import { App } from '@slack/bolt';
+import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
+import { SocketModeClient } from '@slack/socket-mode';
 import dotenv from 'dotenv';
 import pdfParse from 'pdf-parse';
 import fs from 'fs';
@@ -105,12 +106,37 @@ if (socketMode && !SLACK_APP_TOKEN) {
   throw new Error('SLACK_APP_TOKEN is required when SLACK_SOCKET_MODE=true.');
 }
 
+// Socket Mode ping/pong timeout configuration
+// Defaults in @slack/socket-mode: clientPingTimeout=5000ms, serverPingTimeout=30000ms
+// Increase clientPingTimeout to avoid spurious reconnections on high-latency networks.
+const SOCKET_MODE_CLIENT_PING_TIMEOUT_MS = Number(process.env.SOCKET_MODE_CLIENT_PING_TIMEOUT_MS || '15000');
+const SOCKET_MODE_SERVER_PING_TIMEOUT_MS = Number(process.env.SOCKET_MODE_SERVER_PING_TIMEOUT_MS || '60000');
+
+let receiver: SocketModeReceiver | undefined;
+if (socketMode) {
+  const appToken = SLACK_APP_TOKEN!; // guaranteed by guard above
+  const socketModeClient = new SocketModeClient({
+    appToken,
+    clientPingTimeout: SOCKET_MODE_CLIENT_PING_TIMEOUT_MS,
+    serverPingTimeout: SOCKET_MODE_SERVER_PING_TIMEOUT_MS,
+    logLevel: LogLevel.INFO,
+  });
+  receiver = new SocketModeReceiver({
+    appToken,
+    logger: undefined, // use Bolt's default logger
+    logLevel: LogLevel.INFO,
+  });
+  // Replace the internal SocketModeClient with our configured one
+  (receiver as any).client = socketModeClient;
+}
+
 const app = new App({
   token: SLACK_BOT_TOKEN,
   signingSecret: SLACK_SIGNING_SECRET,
   socketMode,
   appToken: SLACK_APP_TOKEN,
   port: PORT ? Number(PORT) : 3000,
+  receiver,
 });
 
 // Register health-check and status endpoints only when running in HTTP mode (not Socket Mode)

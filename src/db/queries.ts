@@ -1,5 +1,14 @@
+import { eq, like, lt, gte, lte, desc, and } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getDbConnection, papers, summaries, type Paper, type Summary } from './index.js';
+
+/**
+ * Escape special LIKE metacharacters (%, _, \) in a user-supplied search value
+ * so that the string is matched literally rather than as a pattern.
+ */
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
 
 /**
  * Get database connection (lazy initialization)
@@ -16,9 +25,10 @@ export function getRecentPapers(limit = 20, offset = 0): Paper[] {
   return db
     .select()
     .from(papers)
-    .orderBy(papers.processed_at)
+    .orderBy(desc(papers.processed_at))
     .limit(limit)
-    .offset(offset);
+    .offset(offset)
+    .all();
 }
 
 /**
@@ -29,9 +39,10 @@ export function getPaperByChannel(channel: string, limit = 100): Paper[] {
   return db
     .select()
     .from(papers)
-    .where((table) => table.channel === channel)
-    .orderBy(papers.processed_at)
-    .limit(limit);
+    .where(eq(papers.channel, channel))
+    .orderBy(desc(papers.processed_at))
+    .limit(limit)
+    .all();
 }
 
 /**
@@ -42,7 +53,7 @@ export function getPaperByThreadTs(threadTs: string): Paper | undefined {
   return db
     .select()
     .from(papers)
-    .where((table) => table.thread_ts === threadTs)
+    .where(eq(papers.thread_ts, threadTs))
     .get();
 }
 
@@ -54,21 +65,33 @@ export function getPaperByFileId(fileId: string): Paper | undefined {
   return db
     .select()
     .from(papers)
-    .where((table) => table.file_id === fileId)
+    .where(eq(papers.file_id, fileId))
     .get();
 }
 
 /**
- * Query papers by venue
+ * Query papers by venue (searches via joined summaries, since venue is stored there)
  */
 export function getPaperByVenue(venue: string, limit = 50): Paper[] {
   const db = getDb();
   return db
-    .select()
+    .select({
+      id: papers.id,
+      file_id: papers.file_id,
+      file_name: papers.file_name,
+      channel: papers.channel,
+      message_ts: papers.message_ts,
+      thread_ts: papers.thread_ts,
+      is_paper: papers.is_paper,
+      processed_at: papers.processed_at,
+      skipped: papers.skipped,
+    })
     .from(papers)
-    .where((table) => table.venue && table.venue.toLowerCase().includes(venue.toLowerCase()))
-    .orderBy(papers.processed_at)
-    .limit(limit);
+    .innerJoin(summaries, eq(summaries.paper_id, papers.id))
+    .where(like(summaries.venue, `%${escapeLike(venue)}%`))
+    .orderBy(desc(papers.processed_at))
+    .limit(limit)
+    .all() as Paper[];
 }
 
 /**
@@ -79,8 +102,9 @@ export function getRecentSummaries(limit = 20): Summary[] {
   return db
     .select()
     .from(summaries)
-    .orderBy(summaries.posted_at)
-    .limit(limit);
+    .orderBy(desc(summaries.posted_at))
+    .limit(limit)
+    .all();
 }
 
 /**
@@ -91,9 +115,10 @@ export function getSummariesByVenue(venue: string, limit = 50): Summary[] {
   return db
     .select()
     .from(summaries)
-    .where((table) => table.venue && table.venue.toLowerCase().includes(venue.toLowerCase()))
-    .orderBy(summaries.posted_at)
-    .limit(limit);
+    .where(like(summaries.venue, `%${escapeLike(venue)}%`))
+    .orderBy(desc(summaries.posted_at))
+    .limit(limit)
+    .all();
 }
 
 /**
@@ -104,38 +129,45 @@ export function getSummaryByPaperId(paperId: number): Summary | undefined {
   return db
     .select()
     .from(summaries)
-    .where((table) => table.paper_id === paperId)
+    .where(eq(summaries.paper_id, paperId))
     .get();
 }
 
 /**
- * Get summaries by channel
+ * Get summaries by channel (joins summaries → papers to filter by channel)
  */
 export function getSummariesByChannel(channel: string, limit = 100): Summary[] {
   const db = getDb();
   return db
-    .select()
+    .select({
+      id: summaries.id,
+      paper_id: summaries.paper_id,
+      title: summaries.title,
+      venue: summaries.venue,
+      summary: summaries.summary,
+      posted_at: summaries.posted_at,
+    })
     .from(summaries)
-    .from(papers)
-    .where((table) => table.paper_id && table.channel === channel)
-    .orderBy(summaries.posted_at)
-    .limit(limit);
+    .innerJoin(papers, eq(summaries.paper_id, papers.id))
+    .where(eq(papers.channel, channel))
+    .orderBy(desc(summaries.posted_at))
+    .limit(limit)
+    .all() as Summary[];
 }
 
 /**
- * Search papers by text in title or venue
+ * Search summaries by text in title or venue
  */
-export function searchPapers(query: string, limit = 50): Paper[] {
+export function searchPapers(query: string, limit = 50): Summary[] {
   const db = getDb();
-  const searchTerm = `%${query}%`;
   return db
     .select()
-    .from(papers)
-    .where((table) =>
-      (table.title && table.title.toLowerCase().includes(query.toLowerCase())) ||
-      (table.venue && table.venue.toLowerCase().includes(query.toLowerCase()))
+    .from(summaries)
+    .where(
+      like(summaries.title, `%${escapeLike(query)}%`),
     )
-    .limit(limit);
+    .limit(limit)
+    .all();
 }
 
 /**
@@ -146,12 +178,14 @@ export function getPapersByDateRange(startDate: Date, endDate: Date): Paper[] {
   return db
     .select()
     .from(papers)
-    .where((table) =>
-      table.processed_at &&
-      table.processed_at >= startDate &&
-      table.processed_at <= endDate
+    .where(
+      and(
+        gte(papers.processed_at, startDate),
+        lte(papers.processed_at, endDate),
+      ),
     )
-    .orderBy(papers.processed_at);
+    .orderBy(papers.processed_at)
+    .all();
 }
 
 /**
@@ -159,33 +193,29 @@ export function getPapersByDateRange(startDate: Date, endDate: Date): Paper[] {
  */
 export function getSummaryStatistics() {
   const db = getDb();
-  const totalPapers = db
-    .select()
-    .from(papers)
-    .where(() => true)
-    .limit(1)
-    .offset(-1);
+  const rawDb = (db as any).$client;
 
-  const totalSummaries = db
-    .select()
-    .from(summaries)
-    .where(() => true)
-    .limit(1)
-    .offset(-1);
+  const totalPapersRow = rawDb
+    .prepare('SELECT COUNT(*) as cnt FROM papers')
+    .get() as { cnt: number };
 
-  // Count papers per venue
-  const papersByVenue = db
-    .prepare('SELECT venue, COUNT(*) as count FROM papers WHERE venue IS NOT NULL GROUP BY venue ORDER BY count DESC LIMIT 10')
+  const totalSummariesRow = rawDb
+    .prepare('SELECT COUNT(*) as cnt FROM summaries')
+    .get() as { cnt: number };
+
+  const papersByVenue = rawDb
+    .prepare(
+      'SELECT venue, COUNT(*) as count FROM summaries WHERE venue IS NOT NULL GROUP BY venue ORDER BY count DESC LIMIT 10',
+    )
     .all() as { venue: string | null; count: number }[];
 
-  // Count papers per channel
-  const papersByChannel = db
+  const papersByChannel = rawDb
     .prepare('SELECT channel, COUNT(*) as count FROM papers GROUP BY channel ORDER BY count DESC')
     .all() as { channel: string; count: number }[];
 
   return {
-    totalPapers: totalPapers?.['COUNT(*)'] || 0,
-    totalSummaries: totalSummaries?.['COUNT(*)'] || 0,
+    totalPapers: totalPapersRow?.cnt || 0,
+    totalSummaries: totalSummariesRow?.cnt || 0,
     topVenues: papersByVenue,
     topChannels: papersByChannel,
   };
@@ -195,9 +225,7 @@ export function getSummaryStatistics() {
  * Check if file has already been processed
  */
 export function hasFileBeenProcessed(fileId: string): boolean {
-  const db = getDb();
-  const paper = getPaperByFileId(fileId);
-  return !!paper;
+  return !!getPaperByFileId(fileId);
 }
 
 /**
@@ -205,23 +233,23 @@ export function hasFileBeenProcessed(fileId: string): boolean {
  */
 export function updatePaperMetadata(
   paperId: number,
-  updateData: { file_name?: string; channel?: string; message_ts?: string; thread_ts?: string }
+  updateData: { file_name?: string; channel?: string; message_ts?: string; thread_ts?: string },
 ): void {
   const db = getDb();
-  const updateValues: Record<string, string> = {};
+  const updateValues: Record<string, unknown> = {};
 
-  if (updateData.file_name) updateValues.file_name = updateData.file_name;
-  if (updateData.channel) updateValues.channel = updateData.channel;
-  if (updateData.message_ts) updateValues.message_ts = updateData.message_ts;
-  if (updateData.thread_ts) updateValues.thread_ts = updateData.thread_ts;
+  if (updateData.file_name !== undefined) updateValues.file_name = updateData.file_name;
+  if (updateData.channel !== undefined) updateValues.channel = updateData.channel;
+  if (updateData.message_ts !== undefined) updateValues.message_ts = updateData.message_ts;
+  if (updateData.thread_ts !== undefined) updateValues.thread_ts = updateData.thread_ts;
+
+  if (Object.keys(updateValues).length === 0) return;
 
   db
     .update(papers)
-    .set({
-      ...updateValues,
-      processed_at: new Date(),
-    })
-    .where((table) => table.id === paperId);
+    .set({ ...updateValues, processed_at: new Date() })
+    .where(eq(papers.id, paperId))
+    .run();
 }
 
 /**
@@ -231,11 +259,9 @@ export function markPaperAsSkipped(paperId: number): void {
   const db = getDb();
   db
     .update(papers)
-    .set({
-      skipped: true,
-      processed_at: new Date(),
-    })
-    .where((table) => table.id === paperId);
+    .set({ skipped: true, processed_at: new Date() })
+    .where(eq(papers.id, paperId))
+    .run();
 }
 
 /**
@@ -262,7 +288,8 @@ export function savePaper(data: {
       processed_at: new Date(),
       skipped: !data.isPaper,
     })
-    .returning({ id: papers.id });
+    .returning({ id: papers.id })
+    .all();
 
   return result[0]?.id || 0;
 }
@@ -286,7 +313,8 @@ export function saveSummary(data: {
       summary: data.summary,
       posted_at: new Date(),
     })
-    .returning({ id: summaries.id });
+    .returning({ id: summaries.id })
+    .all();
 
   return result[0]?.id || 0;
 }
@@ -301,10 +329,9 @@ export function deleteOldPapers(daysOld: number = 90): number {
 
   const result = db
     .delete(papers)
-    .where((table) => table.processed_at && table.processed_at < cutoffDate)
-    .returning();
+    .where(lt(papers.processed_at, cutoffDate))
+    .returning()
+    .all();
 
   return result.length;
 }
-
-export * from './index.js';

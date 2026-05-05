@@ -44,9 +44,51 @@ export function getDbConnection() {
  * Run database migrations from existing JSON files
  */
 function runMigrations(database: Database.Database): void {
-  const processedFilesFile = join(STATE_DIR, 'processed_files.json');
+  // Create tables first so the migration INSERT can succeed
+  const tableExistsStmt = database.prepare(`
+    SELECT name FROM sqlite_master WHERE type='table' AND name='papers'
+  `);
 
-  // Check if there's a processed_files.json to migrate
+  if (!tableExistsStmt.get()) {
+    database.exec(`
+      CREATE TABLE papers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_id TEXT NOT NULL UNIQUE,
+        file_name TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        message_ts TEXT NOT NULL,
+        thread_ts TEXT,
+        is_paper INTEGER NOT NULL DEFAULT 0,
+        processed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        skipped INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+
+    database.exec(`
+      CREATE TABLE summaries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        paper_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        venue TEXT,
+        summary TEXT NOT NULL,
+        posted_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+      );
+    `);
+
+    // Create indexes
+    database.exec('CREATE INDEX IF NOT EXISTS papers_file_id_idx ON papers(file_id)');
+    database.exec('CREATE INDEX IF NOT EXISTS papers_channel_idx ON papers(channel)');
+    database.exec('CREATE INDEX IF NOT EXISTS papers_processed_at_idx ON papers(processed_at)');
+    database.exec('CREATE INDEX IF NOT EXISTS papers_thread_ts_idx ON papers(thread_ts)');
+    database.exec('CREATE INDEX IF NOT EXISTS summaries_paper_id_idx ON summaries(paper_id)');
+    database.exec('CREATE INDEX IF NOT EXISTS summaries_posted_at_idx ON summaries(posted_at)');
+
+    console.log('Database tables and indexes created.');
+  }
+
+  // Migrate from processed_files.json if it exists (tables are now guaranteed to exist)
+  const processedFilesFile = join(STATE_DIR, 'processed_files.json');
   if (fs.existsSync(processedFilesFile)) {
     try {
       const data = fs.readFileSync(processedFilesFile, 'utf-8');
@@ -55,11 +97,10 @@ function runMigrations(database: Database.Database): void {
       if (Array.isArray(stored)) {
         console.log(`Migrating ${stored.length} processed file IDs to database...`);
 
-        const insertStmt = database
-          .prepare(`
-            INSERT OR IGNORE INTO papers (file_id, file_name, channel, message_ts, thread_ts, is_paper, processed_at, skipped)
-            VALUES (?, ?, ?, ?, ?, ?, datetime('now'), 0)
-          `);
+        const insertStmt = database.prepare(`
+          INSERT OR IGNORE INTO papers (file_id, file_name, channel, message_ts, thread_ts, is_paper, processed_at, skipped)
+          VALUES (?, ?, ?, ?, ?, ?, unixepoch(), 0)
+        `);
 
         let migratedCount = 0;
         for (const fileId of stored) {
@@ -77,49 +118,6 @@ function runMigrations(database: Database.Database): void {
       console.error('Error migrating from JSON:', error);
     }
   }
-
-  // Create tables if they don't exist
-  const tableExistsStmt = database.prepare(`
-    SELECT name FROM sqlite_master WHERE type='table' AND name='papers'
-  `);
-
-  if (!tableExistsStmt.get()) {
-    database.exec(`
-      CREATE TABLE papers (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        file_id TEXT NOT NULL UNIQUE,
-        file_name TEXT NOT NULL,
-        channel TEXT NOT NULL,
-        message_ts TEXT NOT NULL,
-        thread_ts TEXT,
-        is_paper INTEGER NOT NULL DEFAULT 0,
-        processed_at TEXT NOT NULL,
-        skipped INTEGER NOT NULL DEFAULT 0
-      );
-    `);
-
-    database.exec(`
-      CREATE TABLE summaries (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        paper_id INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        venue TEXT,
-        summary TEXT NOT NULL,
-        posted_at TEXT NOT NULL,
-        FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
-      );
-    `);
-
-    // Create indexes
-    database.exec('CREATE INDEX IF NOT EXISTS papers_file_id_idx ON papers(file_id)');
-    database.exec('CREATE INDEX IF NOT EXISTS papers_channel_idx ON papers(channel)');
-    database.exec('CREATE INDEX IF NOT EXISTS papers_processed_at_idx ON papers(processed_at)');
-    database.exec('CREATE INDEX IF NOT EXISTS papers_thread_ts_idx ON papers(thread_ts)');
-    database.exec('CREATE INDEX IF NOT EXISTS summaries_paper_id_idx ON summaries(paper_id)');
-    database.exec('CREATE INDEX IF NOT EXISTS summaries_posted_at_idx ON summaries(posted_at)');
-
-    console.log('Database tables and indexes created.');
-  }
 }
 
 /**
@@ -127,7 +125,7 @@ function runMigrations(database: Database.Database): void {
  */
 export function closeDatabase(): void {
   if (dbInstance) {
-    const database = (dbInstance as any).db;
+    const database = (dbInstance as any).$client;
     if (database) {
       database.close();
       dbInstance = null;
@@ -135,5 +133,3 @@ export function closeDatabase(): void {
     }
   }
 }
-
-export * from './schema.js';

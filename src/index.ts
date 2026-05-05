@@ -1,5 +1,6 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { SocketModeClient } from '@slack/socket-mode';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import pdfParse from 'pdf-parse';
 import fs from 'fs';
@@ -30,32 +31,44 @@ import {
 const LOCK_FILE = path.join(process.cwd(), '.state/papers-agent.lock');
 const LOCK_FILE_TIMEOUT_MS = 5000;
 
-function acquireLock(): boolean {
-  const startupTime = Date.now();
+function acquireLock(retries = 0): boolean {
+  const MAX_LOCK_RETRIES = 1;
   const pid = process.pid;
+  const lockData = JSON.stringify({ pid, timestamp: Date.now() });
 
   try {
-    // Try to acquire lock by writing PID and timestamp
-    const lockData = JSON.stringify({ pid, timestamp: startupTime });
-    fs.writeFileSync(LOCK_FILE, lockData, { mode: 0o644 });
-
-    // Verify the lock file was written correctly
-    if (fs.existsSync(LOCK_FILE)) {
-      const readData = fs.readFileSync(LOCK_FILE, 'utf-8');
-      const lockInfo = JSON.parse(readData);
-
-      // Verify this is our lock file by checking process still exists
-      if (lockInfo.pid === pid && lockInfo.timestamp > startupTime - 1000) {
-        console.log(`✓ This is the only instance (PID ${pid})`);
-        return true;
+    // 'wx' opens for writing and fails atomically if the file already exists,
+    // preventing two processes from both believing they are the sole instance.
+    fs.writeFileSync(LOCK_FILE, lockData, { flag: 'wx', mode: 0o644 });
+    console.log(`✓ This is the only instance (PID ${pid})`);
+    return true;
+  } catch (error: any) {
+    if (error.code === 'EEXIST') {
+      // Lock file already exists - check if the owning process is still alive
+      try {
+        const existing = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf-8'));
+        try {
+          process.kill(existing.pid, 0); // throws if the process no longer exists
+          console.error(`✗ Another instance is already running (PID ${existing.pid})`);
+          return false;
+        } catch {
+          // Stale lock from a dead process - remove and retry once
+          if (retries < MAX_LOCK_RETRIES) {
+            console.warn(`Stale lock found for PID ${existing.pid}, removing and retrying...`);
+            fs.unlinkSync(LOCK_FILE);
+            return acquireLock(retries + 1);
+          }
+          console.error('✗ Failed to acquire lock after removing stale lock.');
+          return false;
+        }
+      } catch {
+        console.error('✗ Lock file exists but could not be read; refusing to start.');
+        return false;
       }
     }
-  } catch (error) {
     console.error('Failed to acquire lock:', error);
     return false;
   }
-
-  return false;
 }
 
 function releaseLock(): void {
@@ -162,10 +175,30 @@ const app = new App({
 });
 
 // Register health-check and status endpoints only when running in HTTP mode (not Socket Mode)
-if (!socketMode && (app as any).receiver && (app as any).receiver.app) {
+// and only when DIAGNOSTIC_TOKEN is configured, to prevent information leakage on the
+// internet-reachable Slack endpoint.
+const DIAGNOSTIC_TOKEN = process.env.DIAGNOSTIC_TOKEN;
+if (!socketMode && DIAGNOSTIC_TOKEN && (app as any).receiver && (app as any).receiver.app) {
   const expressApp = (app as any).receiver.app;
+
+  function requireDiagnosticAuth(req: any, res: any, next: any): void {
+    const authHeader = req.headers.authorization ?? '';
+    const expected = `Bearer ${DIAGNOSTIC_TOKEN}`;
+    const authBuf = Buffer.from(authHeader);
+    const expectedBuf = Buffer.from(expected);
+    // Use constant-time comparison to prevent timing-based token disclosure.
+    const valid =
+      authBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(authBuf, expectedBuf);
+    if (!valid) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    next();
+  }
+
   // Simple health‑check
-  expressApp.get('/health', (_req: any, res: any) => {
+  expressApp.get('/health', requireDiagnosticAuth, (_req: any, res: any) => {
     const memoryUsage = process.memoryUsage();
     res.json({
       status: 'ok',
@@ -180,7 +213,7 @@ if (!socketMode && (app as any).receiver && (app as any).receiver.app) {
   });
 
   // Diagnostic endpoint showing processed file IDs
-  expressApp.get('/status', (_req: any, res: any) => {
+  expressApp.get('/status', requireDiagnosticAuth, (_req: any, res: any) => {
     res.json({
       processedFileCount: processedFileTracker.size,
       processedFileIds: processedFileTracker.processedFileIds,
@@ -189,7 +222,7 @@ if (!socketMode && (app as any).receiver && (app as any).receiver.app) {
   });
 
   // Endpoint to get list of unprocessed PDF files
-  expressApp.get('/unprocessed', async (_req: any, res: any) => {
+  expressApp.get('/unprocessed', requireDiagnosticAuth, async (_req: any, res: any) => {
     try {
       const listed = await (app.client as unknown as ReactionClient).files.list({
         count: 50,
@@ -518,19 +551,19 @@ async function processFileById(
   source: ProcessSource = 'event',
   forceRead = false,
 ): Promise<ProcessResult> {
-  const alreadyProcessed = processedFileTracker.has(fileId);
-  if (alreadyProcessed && !forceRead) {
+  if (processedFileTracker.has(fileId) && !forceRead) {
     return { status: 'already_processed', fileId };
-  }
-  if (!alreadyProcessed) {
-    processedFileTracker.add(fileId);
   }
   logger.info(
     `[catch] source=${source} file=${fileId} preferred_channel=${preferredChannel ?? 'n/a'} force_read=${String(forceRead)}`,
   );
 
-  // Get or create paper record
+  // Look up any previously saved record (relevant for forceRead re-processing).
+  // For brand-new files this will be null; we only write to the DB once we have
+  // real file data, so transient failures (download errors, API timeouts) don't
+  // permanently block future retries.
   const existingPaper = getPaperByFileId(fileId);
+  let paperId: number | null = existingPaper?.id ?? null;
 
   // Retry configuration for transient failures
   const MAX_DOWNLOAD_RETRIES = 3;
@@ -576,17 +609,22 @@ async function processFileById(
     const file = info.file as SlackFileLike | undefined;
 
     if (!file || !isPdf(file)) {
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
+      // Permanent failure: save a record so polling doesn't keep retrying this file.
+      if (!existingPaper) {
+        savePaper({
+          fileId,
+          fileName: file?.name || 'unknown',
+          channel: 'unknown',
+          messageTs: fileId,
+          isPaper: false,
+        });
       }
       return { status: 'not_pdf', fileId };
     }
 
     if (!file.url_private_download) {
+      // Possibly transient (the URL may not be available yet): don't save, allow retry.
       logger.warn(`Skipping file ${file.id ?? fileId} because url_private_download is missing.`);
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
-      }
       return { status: 'missing_download', fileId, fileName: file.name };
     }
 
@@ -595,10 +633,8 @@ async function processFileById(
     });
 
     if (!pdfResponse.ok) {
+      // Transient download failure: don't save to DB so the file can be retried.
       logger.error(`Failed to download PDF ${file.id ?? fileId}: ${pdfResponse.status} ${pdfResponse.statusText}`);
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
-      }
       return { status: 'download_failed', fileId, fileName: file.name };
     }
 
@@ -608,10 +644,8 @@ async function processFileById(
     try {
       parsed = await pdfParse(pdfBuffer);
     } catch (parseError) {
+      // Transient parse error: don't save, allow retry.
       logger.error(`Failed to parse PDF ${file.id ?? fileId}: ${parseError instanceof Error ? parseError.message : 'Unknown error'}`);
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
-      }
       return {
         status: 'error',
         fileId,
@@ -624,15 +658,22 @@ async function processFileById(
 
     shareContext = extractShareContext(file, preferredChannel);
     if (!shareContext) {
+      // Possibly transient (file may not be shared in a channel yet): don't save.
       logger.warn(`Cannot resolve message context for file ${file.id ?? fileId}.`);
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
-      }
       return { status: 'missing_context', fileId, fileName: file.name };
     }
 
-    // Update paper metadata from file
-    if (existingPaper) {
+    // We now have all the real file data — save or update the paper record.
+    if (!existingPaper) {
+      paperId = savePaper({
+        fileId,
+        fileName: file.name || 'paper.pdf',
+        channel: shareContext.channel,
+        messageTs: shareContext.messageTs,
+        threadTs: shareContext.threadTs,
+        isPaper: false,
+      });
+    } else {
       updatePaperMetadata(existingPaper.id, {
         file_name: file.name || 'paper.pdf',
         channel: shareContext.channel,
@@ -650,8 +691,8 @@ async function processFileById(
       await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'wave');
       logger.info(`File ${file.id ?? fileId} does not look like a research paper.`);
 
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
+      if (paperId) {
+        markPaperAsSkipped(paperId);
       }
       fileProcessState.set(fileId, {
         isPaper: false,
@@ -667,14 +708,11 @@ async function processFileById(
       };
     }
 
-    // Update paper to be classified as paper
-    if (existingPaper) {
-      const stmt = (db as any).$client.prepare(`
-          UPDATE papers
-          SET is_paper = ?, skipped = 0, processed_at = ?
-          WHERE id = ?
-        `);
-      stmt.run(1, new Date().toISOString(), existingPaper.id);
+    // Update paper to be classified as paper (use Unix epoch to match schema INTEGER type)
+    if (paperId) {
+      (db as any).$client
+        .prepare('UPDATE papers SET is_paper = 1, skipped = 0, processed_at = ? WHERE id = ?')
+        .run(Math.floor(Date.now() / 1000), paperId);
     }
 
     await safeAddReaction(client, logger, shareContext.channel, shareContext.messageTs, 'eyes');
@@ -692,8 +730,8 @@ async function processFileById(
         }.`,
       );
 
-      if (existingPaper) {
-        markPaperAsSkipped(existingPaper.id);
+      if (paperId) {
+        markPaperAsSkipped(paperId);
       }
       fileProcessState.set(fileId, {
         isPaper: true,
@@ -719,14 +757,14 @@ async function processFileById(
     });
 
     // Save summary to database
-    if (existingPaper) {
+    if (paperId) {
       const paperLabel = summaryResult.paperLabel || 'Unknown';
       const venueMatch = paperLabel.match(/published in (.+)/);
       const venue = venueMatch?.[1];
       const title = paperLabel.split(/ - (?:published in )?/)[0];
 
       saveSummary({
-        paperId: existingPaper.id,
+        paperId,
         title,
         venue,
         summary: summaryResult.summary,
@@ -742,8 +780,10 @@ async function processFileById(
     return { status: 'posted', fileId, fileName: file.name };
   } catch (error) {
     logger.error(error);
-    if (existingPaper) {
-      markPaperAsSkipped(existingPaper.id);
+    // Only mark as skipped if we already persisted a paper record; transient
+    // errors before savePaper() leave no DB row and will be retried naturally.
+    if (paperId) {
+      markPaperAsSkipped(paperId);
     }
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
     return { status: 'error', fileId, errorMessage };
@@ -885,7 +925,10 @@ async function start(): Promise<void> {
         for (const file of files) {
           const fileId = file.id;
           if (!fileId) continue;
-          // Always process files in polling - the tracker handles deduplication
+          // Skip files that existed before this process started to avoid backfilling
+          // old history on a fresh deployment with an empty database.
+          const created = (file as { created?: number }).created ?? 0;
+          if (created < startupUnix) continue;
           await processFileById(
             app.client as unknown as ReactionClient,
             app.logger as unknown as LoggerLike,

@@ -18,9 +18,15 @@ let dbInstance: ReturnType<typeof drizzle> | null = null;
 
 export function getDbConnection() {
   if (!dbInstance) {
-    // Ensure state directory exists
+    // Ensure state directory exists for migration state files
     if (!fs.existsSync(STATE_DIR)) {
       fs.mkdirSync(STATE_DIR, { recursive: true });
+    }
+
+    // Ensure the configured database directory exists
+    const dbDir = dirname(DB_PATH);
+    if (!fs.existsSync(dbDir)) {
+      fs.mkdirSync(dbDir, { recursive: true });
     }
 
     const database = new Database(DB_PATH);

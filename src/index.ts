@@ -2,7 +2,7 @@ import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { SocketModeClient } from '@slack/socket-mode';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
-import pdfParse from 'pdf-parse';
+import { PDFParse } from 'pdf-parse';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -642,7 +642,8 @@ async function processFileById(
     let parsed: { text?: string };
 
     try {
-      parsed = await pdfParse(pdfBuffer);
+      const parser = new PDFParse({ data: pdfBuffer });
+      parsed = await parser.getText();
     } catch (parseError) {
       // Transient parse error: don't save, allow retry.
       logger.error(`Failed to parse PDF ${file.id ?? fileId}: ${parseError instanceof Error ? parseError.message : 'Unknown error'}`);

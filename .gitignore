@@ -2,3 +2,6 @@ node_modules/
 dist/
 .state/
 *.lock
+.env
+logs/
+.DS_Store

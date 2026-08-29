@@ -1,6 +1,6 @@
 {
   "name": "slack-paper-agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,22 +11,24 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@langchain/core": "^1.1.19",
     "@langchain/langgraph": "^1.1.4",
-    "@langchain/openai": "^1.2.5",
-    "@slack/bolt": "^4.3.0",
-    "@slack/socket-mode": "^2.0.5",
-    "better-sqlite3": "^12.6.2",
+    "@slack/bolt": "^5.0.0",
+    "@slack/socket-mode": "^3.0.1",
+    "better-sqlite3": "^13.0.3",
     "dotenv": "^17.2.3",
     "drizzle-orm": "^0.45.1",
-    "openai": "^6.4.0",
-    "pdf-parse": "^1.1.1"
+    "openai": "^7.8.0",
+    "pdf-parse": "^2.4.5",
+    "undici": "^7.29.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
-    "@types/node": "^24.1.0",
-    "@types/pdf-parse": "^1.1.5",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.4.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.2"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": true,
+    "esbuild@0.28.2": true
   }
 }
